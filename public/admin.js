@@ -1283,15 +1283,53 @@ async function openTxn(id) {
       ${!t.voided_by_txn_id && !t.client_uuid.startsWith('void-') && t.entries.length ? '<button class="btn ghost small" id="tx-move">Move to another event…</button>' : ''}
       <button class="btn ghost small" id="tx-close">Close</button>
     </div>
-    <div id="tx-move-box" hidden></div>`;
+    <div id="tx-move-box" hidden></div>
+    <div id="tx-void-box" hidden></div>`;
   d.hidden = false;
   $('txn-modal').hidden = false;
   $('tx-close').onclick = closeTxnModal;
-  if ($('tx-move')) $('tx-move').onclick = () => openTxnMove(t);
+  if ($('tx-move')) $('tx-move').onclick = () => { $('tx-void-box').hidden = true; openTxnMove(t); };
   if ($('tx-void')) $('tx-void').onclick = async () => {
+    if (t.entries.length > 1) { openTxnVoid(t); return; }
     if (!confirm('Void this transaction? A correcting record is added; nothing is deleted.')) return;
     try { await jpost(`/admin/txns/${id}/void`, {}); toast('Voided'); closeTxnModal(); renderTxns(); }
     catch (e) { toast(e.message, true); }
+  };
+}
+
+// Void some of the people on a group transaction, keeping the rest. Each
+// checked person is split onto their own copy, which is voided; everyone
+// checked is the ordinary whole-transaction void.
+function openTxnVoid(t) {
+  $('tx-move-box').hidden = true;
+  const box = $('tx-void-box');
+  const isIn = t.direction === 'in';
+  box.innerHTML = `
+    <h3>Void</h3>
+    <p class="hint left">Check who to void. Everyone left unchecked stays exactly as they are.
+      ${isIn
+        ? 'Voiding someone from a sign-in removes their whole visit: if they have already been signed out, their sign-out is voided too. A portal attendance push still waiting is dropped; one already <b>sent</b> must be un-marked on the portal by hand — you will be told.'
+        : 'Voiding someone from a sign-out puts them back on site.'}
+      Nothing is deleted — a correcting record is added.</p>
+    <div>${t.entries.map((e) => `<label class="check"><input type="checkbox" data-void-person="${e.person_id}">
+      ${esc(e.first_name)} ${esc(e.last_name)}</label>`).join('')}</div>
+    <div class="row wrap"><button class="btn primary small" id="tx-void-go">Void checked</button></div>`;
+  box.hidden = false;
+  $('tx-void-go').onclick = async () => {
+    const checks = [...box.querySelectorAll('[data-void-person]')];
+    const person_ids = checks.filter((c) => c.checked).map((c) => Number(c.dataset.voidPerson));
+    if (!person_ids.length) { toast('Check at least one person', true); return; }
+    const names = checks.filter((c) => c.checked).map((c) => c.parentElement.textContent.trim());
+    const all = person_ids.length === checks.length;
+    if (!confirm(all ? 'Void the whole transaction (everyone on it)?'
+      : `Void ${names.join(', ')} only? The other ${checks.length - person_ids.length} stay as they are.`)) return;
+    try {
+      const r = await jpost(`/admin/txns/${t.id}/void`, all ? {} : { person_ids });
+      if (r.already_sent && r.already_sent.length) {
+        alert(`Voided. Already marked attended on the portal for ${t.event_title} — un-mark by hand:\n${r.already_sent.join('\n')}`);
+      } else toast(all ? 'Voided' : `Voided ${names.join(', ')}`);
+      closeTxnModal(); renderTxns();
+    } catch (err) { toast(err.message, true); }
   };
 }
 function closeTxnModal() { $('txn-modal').hidden = true; $('tx-detail').hidden = true; }

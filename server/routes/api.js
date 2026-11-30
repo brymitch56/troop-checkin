@@ -7,6 +7,7 @@ const multer = require('multer');
 const { db, SIG_DIR, UPLOAD_DIR } = require('../db');
 const auth = require('../auth');
 const roster = require('../lib/rosterImport');
+const { NOT_MARKER } = require('../lib/voidMarkers');
 const corrections = require('../lib/onsiteCorrections');
 const levelGroups = require('../lib/levelGroups');
 
@@ -752,7 +753,7 @@ router.post('/message-onsite', express.json(), async (req, res) => {
          JOIN txn t ON t.id = tp.txn_id
          JOIN person p ON p.id = tp.person_id
          JOIN event e ON e.id = t.event_id
-        WHERE t.event_id = ? AND t.direction = 'in' AND t.voided_by_txn_id IS NULL
+        WHERE t.event_id = ? AND t.direction = 'in' AND t.voided_by_txn_id IS NULL AND ${NOT_MARKER}
           AND p.is_youth = 1 AND (? IS NULL OR p.patrol = ?)
           AND (? IS NULL OR ${levelGroups.LEVEL_SQL})`
     ).all(b.event_id, patrol, patrol, level, level);
@@ -782,7 +783,7 @@ router.post('/message-onsite', express.json(), async (req, res) => {
           `SELECT DISTINCT p.id FROM txn_person tp
              JOIN txn t ON t.id = tp.txn_id
              JOIN person p ON p.id = tp.person_id
-            WHERE t.event_id = ? AND t.direction = 'in' AND t.voided_by_txn_id IS NULL
+            WHERE t.event_id = ? AND t.direction = 'in' AND t.voided_by_txn_id IS NULL AND ${NOT_MARKER}
               AND p.is_youth = 0`
         ).all(b.event_id).map((x) => x.id);
       }

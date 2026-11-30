@@ -324,7 +324,124 @@ function moveVisit(personId, txnId, eventId, staffId) {
   })();
 }
 
+// ------------------------------------------------------------- voids ------
+/**
+ * Void = append-only correction: a marker txn reverses the state effect of
+ * the original; the original row is never mutated beyond voided_by_txn_id.
+ * Voiding a sign-in closes its open rows; voiding a sign-out re-opens the
+ * sign-in it closed (unless that one is voided). Call inside a transaction.
+ * Returns the marker txn id.
+ */
+function voidTxnRows(t, staffId, tag = 'void') {
+  const entries = db.prepare('SELECT * FROM txn_person WHERE txn_id = ?').all(t.id);
+  const v = db.prepare(
+    `INSERT INTO txn (client_uuid, event_id, direction, signed_at, staff_id, close_method)
+     VALUES (?, ?, ?, ?, ?, 'admin_close')`
+  ).run(`${tag}-${t.id}-${Date.now()}`, t.event_id, t.direction, new Date().toISOString(), staffId);
+  const voidId = Number(v.lastInsertRowid);
+  for (const e of entries) {
+    db.prepare('INSERT INTO txn_person (txn_id, person_id, open, in_txn_id) VALUES (?, ?, 0, ?)')
+      .run(voidId, e.person_id, t.id);
+    if (t.direction === 'in') {
+      db.prepare('UPDATE txn_person SET open = 0 WHERE txn_id = ? AND person_id = ?').run(t.id, e.person_id);
+    } else if (e.in_txn_id) {
+      const inTxn = db.prepare('SELECT voided_by_txn_id FROM txn WHERE id = ?').get(e.in_txn_id);
+      if (inTxn && !inTxn.voided_by_txn_id) {
+        db.prepare('UPDATE txn_person SET open = 1 WHERE txn_id = ? AND person_id = ?').run(e.in_txn_id, e.person_id);
+      }
+    }
+  }
+  db.prepare('UPDATE txn SET voided_by_txn_id = ? WHERE id = ?').run(voidId, t.id);
+  return voidId;
+}
+
+function voidableTxn(txnId) {
+  const t = db.prepare('SELECT * FROM txn WHERE id = ?').get(txnId);
+  if (!t) fail(404, 'No such transaction.');
+  if (t.voided_by_txn_id) fail(409, 'Already voided.');
+  if (require('./voidMarkers').isMarker(t.client_uuid)) fail(400, 'That is a void marker, not a sign-in or sign-out.');
+  return t;
+}
+
+/** Whole-txn void (Admin → Void). Returns { voided: [[voidedId, markerId]] }. */
+function voidTxn(txnId, staffId) {
+  const t = voidableTxn(txnId);
+  const voidId = db.transaction(() => voidTxnRows(t, staffId))();
+  return { voided: [[t.id, voidId]], split: [], people: [] };
+}
+
+/**
+ * Split one person off a group txn onto their own copy of it — same event,
+ * direction, time, signer, signature, flags — and re-point anything that
+ * referenced their row of the original (their sign-out's in_txn_id). The
+ * original keeps everyone else. Call inside a transaction. Returns the copy's id.
+ */
+function splitOff(t, personId, staffId) {
+  const r = db.prepare(
+    `INSERT INTO txn (client_uuid, event_id, direction, signed_at, received_at, staff_id, signer_person_id,
+                      signer_name_override, signature_path, close_method, sms_sid, forced, permission_override)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(`split-${t.id}-${personId}-${Date.now()}`, t.event_id, t.direction, t.signed_at, t.received_at,
+    t.staff_id, t.signer_person_id, t.signer_name_override, t.signature_path, t.close_method, t.sms_sid,
+    t.forced || 0, t.permission_override || 0);
+  const id = Number(r.lastInsertRowid);
+  db.prepare('UPDATE txn_person SET txn_id = ? WHERE txn_id = ? AND person_id = ?').run(id, t.id, personId);
+  if (t.direction === 'in') {
+    db.prepare('UPDATE txn_person SET in_txn_id = ? WHERE in_txn_id = ? AND person_id = ?').run(id, t.id, personId);
+  }
+  logCorrection('split', personId, t.id, id, staffId);
+  return id;
+}
+
+/**
+ * Partial void: take only these people off a group transaction, leaving the
+ * others exactly as they were. Each person is split onto their own copy,
+ * which is then voided like any other txn — so reports, the On-site list,
+ * exports and integrations all see an ordinary voided txn.
+ *
+ * On a SIGN-IN this voids the person's whole visit: a sign-in made by
+ * mistake means they were never there, so if they have since been signed out
+ * their sign-out is taken off and voided the same way. On a SIGN-OUT only
+ * the sign-out goes, and they are back on site (as with a whole-txn void).
+ *
+ * Everyone selected = the whole-txn void, unchanged. Returns
+ * { voided: [[voidedId, markerId]], split: [newTxnIds], people: [{ person_id, event_id }] }
+ * — the caller owns the attendance queue and webhooks (after commit).
+ */
+function voidPeople(txnId, personIds, staffId) {
+  const t = voidableTxn(txnId);
+  const onTxn = db.prepare('SELECT person_id FROM txn_person WHERE txn_id = ?').all(t.id).map((r) => r.person_id);
+  const ids = [...new Set((personIds || []).map(Number))];
+  if (!ids.length) fail(400, 'Pick at least one person to void.');
+  const stray = ids.filter((id) => !onTxn.includes(id));
+  if (stray.length) fail(400, `Person #${stray[0]} is not on transaction #${t.id}.`);
+  if (ids.length === onTxn.length) {
+    const r = voidTxn(t.id, staffId);
+    return { ...r, people: ids.map((person_id) => ({ person_id, event_id: t.event_id, direction: t.direction })) };
+  }
+  return db.transaction(() => {
+    const voided = [], split = [];
+    for (const pid of ids) {
+      const sid = splitOff(t, pid, staffId);
+      split.push(sid);
+      voided.push([sid, voidTxnRows({ ...t, id: sid }, staffId)]);
+      if (t.direction !== 'in') continue;
+      // their sign-out(s) for this visit, if they have left
+      for (const out of db.prepare(
+        `SELECT t.* FROM txn t JOIN txn_person tp ON tp.txn_id = t.id
+          WHERE tp.person_id = ? AND tp.in_txn_id = ? AND t.direction = 'out'
+            AND t.voided_by_txn_id IS NULL AND t.client_uuid NOT LIKE 'void-%'`).all(pid, sid)) {
+        const others = db.prepare('SELECT COUNT(*) c FROM txn_person WHERE txn_id = ? AND person_id != ?').get(out.id, pid).c;
+        const target = others ? { ...out, id: splitOff(out, pid, staffId) } : out;
+        if (others) split.push(target.id);
+        voided.push([target.id, voidTxnRows(target, staffId)]);
+      }
+    }
+    return { voided, split, people: ids.map((person_id) => ({ person_id, event_id: t.event_id, direction: t.direction })) };
+  })();
+}
+
 module.exports = {
   CorrectionError, optionsFor, move, copy, remove, closeLinked, linkedOpens, opensAreOneGroup, linkedTxnIds,
-  moveVisit,
+  moveVisit, voidTxn, voidPeople,
 };
