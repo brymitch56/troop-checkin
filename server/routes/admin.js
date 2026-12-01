@@ -613,40 +613,43 @@ router.get('/txns/:id', (req, res) => {
 
 // Void = append-only correction: a new marker txn reverses the state effect
 // of the original; the original row is never mutated beyond voided_by_txn_id.
+// Body { person_ids } voids only those people off a group txn (each is split
+// onto their own copy, which is voided; see onsiteCorrections.voidPeople).
+// Omitted, or everyone on the txn = the whole-txn void.
 router.post('/txns/:id/void', (req, res) => {
-  const t = db.prepare('SELECT * FROM txn WHERE id = ?').get(req.params.id);
-  if (!t) return res.status(404).json({ error: 'No such transaction.' });
-  if (t.voided_by_txn_id) return res.status(409).json({ error: 'Already voided.' });
-  if (t.close_method === 'admin_close' && !t.signature_path && t.direction === 'out') {
-    // fine — admin closes are voidable like any other txn
+  const corrections = require('../lib/onsiteCorrections');
+  const webhook = require('../lib/webhook');
+  const b = req.body || {};
+  const partial = Array.isArray(b.person_ids) && b.person_ids.length;
+  let r;
+  try {
+    r = partial ? corrections.voidPeople(req.params.id, b.person_ids, req.staff.staff_id)
+      : corrections.voidTxn(req.params.id, req.staff.staff_id);
+  } catch (e) {
+    if (e instanceof corrections.CorrectionError) return res.status(e.status).json({ error: e.message });
+    throw e;
   }
-  const entries = db.prepare('SELECT * FROM txn_person WHERE txn_id = ?').all(t.id);
-  const run = db.transaction(() => {
-    const v = db.prepare(
-      `INSERT INTO txn (client_uuid, event_id, direction, signed_at, staff_id, close_method)
-       VALUES (?, ?, ?, ?, ?, 'admin_close')`
-    ).run(`void-${t.id}-${Date.now()}`, t.event_id, t.direction, new Date().toISOString(), req.staff.staff_id);
-    const voidId = Number(v.lastInsertRowid);
-    for (const e of entries) {
-      db.prepare(`INSERT INTO txn_person (txn_id, person_id, open, in_txn_id) VALUES (?, ?, 0, ?)`)
-        .run(voidId, e.person_id, t.id);
-      if (t.direction === 'in') {
-        // voiding a sign-in closes its open rows
-        db.prepare('UPDATE txn_person SET open = 0 WHERE txn_id = ? AND person_id = ?').run(t.id, e.person_id);
-      } else if (e.in_txn_id) {
-        // voiding a sign-out re-opens the original sign-in (unless that one is voided)
-        const inTxn = db.prepare('SELECT voided_by_txn_id FROM txn WHERE id = ?').get(e.in_txn_id);
-        if (inTxn && !inTxn.voided_by_txn_id) {
-          db.prepare('UPDATE txn_person SET open = 1 WHERE txn_id = ? AND person_id = ?').run(e.in_txn_id, e.person_id);
+  // after commit; no-ops unless enabled. A split copy is announced before its
+  // void so a consumer never sees a void for a txn it has not heard of.
+  for (const id of r.split) webhook.emitTxnCreated(id);
+  for (const [voided, marker] of r.voided) webhook.emitTxnVoided(voided, marker);
+  // a voided visit must not reach the portal: drop any push still waiting.
+  // One already SENT cannot be taken back from here — say so.
+  const already_sent = [];
+  if (partial) {
+    const attendanceSync = require('../lib/attendanceSync');
+    for (const p of r.people) {
+      try {
+        const q = attendanceSync.requeueMoved(p.person_id, p.event_id, null, { closed: false });
+        // after a sign-out void the visit still happened — a sent push is right
+        if (q.already_sent && p.direction === 'in') {
+          const n = db.prepare('SELECT first_name, last_name FROM person WHERE id = ?').get(p.person_id);
+          already_sent.push(n ? `${n.first_name} ${n.last_name}` : `#${p.person_id}`);
         }
-      }
+      } catch (e) { console.error('[tlc-attendance] dequeue after void failed:', e.message); }
     }
-    db.prepare('UPDATE txn SET voided_by_txn_id = ? WHERE id = ?').run(voidId, t.id);
-    return voidId;
-  });
-  const voidTxnId = run();
-  require('../lib/webhook').emitTxnVoided(t.id, voidTxnId); // after commit; no-op unless enabled
-  res.json({ ok: true, void_txn_id: voidTxnId });
+  }
+  res.json({ ok: true, void_txn_id: r.voided[0] && r.voided[0][1], voided: r.voided, already_sent });
 });
 
 // Move visits to another event after the fact — someone signed into the
@@ -1317,8 +1320,10 @@ const attendanceFilters = (q) => {
     level, level,
   ];
 };
+// void markers are not visits (lib/voidMarkers)
 const ATTENDANCE_WHERE = `
-      WHERE (? IS NULL OR t.event_id = ?)
+      WHERE ${require('../lib/voidMarkers').NOT_MARKER}
+        AND (? IS NULL OR t.event_id = ?)
         AND (? IS NULL OR tp.person_id = ?)
         AND (? IS NULL OR datetime(t.signed_at) >= datetime(?))
         AND (? IS NULL OR datetime(t.signed_at) <= datetime(?, '+1 day'))
